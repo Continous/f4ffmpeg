@@ -162,9 +162,6 @@ namespace f4ffmpeg
         AVHWDeviceType initializedHardwareDeviceType =
             AV_HWDEVICE_TYPE_NONE;
 
-        AVPixelFormat hardwarePixelFormat =
-            AV_PIX_FMT_NONE;
-
         const AVCodec* videoCodec = nullptr;
         const AVCodec* activeCodec = nullptr;
 

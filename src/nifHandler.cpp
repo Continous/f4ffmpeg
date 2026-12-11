@@ -34,6 +34,7 @@
 #include <RE/B/BSShaderMaterial.h>
 #include <RE/B/BSShaderProperty.h>
 #include <RE/B/BSShaderTextureSet.h>
+#include <RE/B/BSTSmartPointer.h>
 #include <RE/B/BSTextureSet.h>
 #include <RE/T/TESCellFullyLoadedEvent.h>
 #include <RE/T/TESDataHandler.h>
@@ -1304,6 +1305,8 @@ namespace f4ffmpeg
         {
             resolvedLocationPlaybackSettings result{baseSettings, {}, false};
             result.settings.locationOverrides.clear();
+            if (baseSettings.locationOverrides.empty())
+                return result;
 
             auto applyEditorId =
                 [&](const char* editorId) -> bool
@@ -2036,7 +2039,7 @@ namespace f4ffmpeg
             if (!needsExpansion)
                 return shaderUvCleanResult::unchanged;
 
-            auto* cleanMaterial = sourceMaterial->Create();
+            RE::BSTSmartPointer cleanMaterial{sourceMaterial->Create()};
             if (cleanMaterial == nullptr)
                 return shaderUvCleanResult::failed;
 
@@ -2054,55 +2057,11 @@ namespace f4ffmpeg
             // Do not mutate sourceMaterial in place: shader materials may be
             // shared across scene instances. SetMaterial(false) lets Fallout
             // hash/deduplicate the atlas-expanded copy and own the material.
-            shaderProperty->SetMaterial(cleanMaterial, false);
-            delete cleanMaterial;
+            shaderProperty->SetMaterial(cleanMaterial.get(), false);
 
             // Any passes constructed against the atlas-cell transform are stale.
             shaderProperty->DoClearRenderPasses();
             return shaderUvCleanResult::reset;
-        }
-
-        bool nukaColaCommercialSurfaceNeedsSanitization(
-            RE::BSShaderProperty* shaderProperty,
-            RE::BSGeometry* geometry)
-        {
-            if (shaderProperty == nullptr)
-                return false;
-
-            if (shaderProperty->controllers)
-                return true;
-
-            if (shaderProperty->material == nullptr)
-                return true;
-
-            for (std::size_t uvSet = 0; uvSet < 2; ++uvSet)
-            {
-                const auto& offset =
-                    shaderProperty->material->texCoordOffset[uvSet];
-                const auto& scale =
-                    shaderProperty->material->texCoordScale[uvSet];
-
-                if (offset != RE::NiPoint2::ZERO ||
-                    scale.x != nukaColaCommercialAtlasDimension ||
-                    scale.y != nukaColaCommercialAtlasDimension)
-                {
-                    return true;
-                }
-            }
-
-            static const RE::BSFixedString behaviorGraphKey{"BGED"};
-            for (RE::NiAVObject* current = geometry;
-                 current != nullptr;
-                 current = current->parent)
-            {
-                if (current->controllers ||
-                    current->HasExtraData(behaviorGraphKey))
-                {
-                    return true;
-                }
-            }
-
-            return false;
         }
 
         void sanitizeNukaColaMachineScreenObject(
@@ -3218,10 +3177,6 @@ namespace f4ffmpeg
             std::string>
             texturePathsByVanillaSrv;
 
-        std::unordered_set<
-            REX::W32::ID3D11ShaderResourceView*>
-            suppressedVanillaSrvs;
-
         bool workshopTvRasterScanSuppressionEnabled =
             false;
 
@@ -3229,9 +3184,6 @@ namespace f4ffmpeg
             false;
 
         bool workshopTvWarpSuppressionEnabled =
-            false;
-
-        std::atomic_bool rasterScanSuppressionObserved =
             false;
 
         std::atomic_bool hasPresentationBindings =
@@ -3464,56 +3416,6 @@ namespace f4ffmpeg
                 modeName(target->getMode()),
                 target->getTexturePath(),
                 target->getVideoPath(),
-                sourceName
-                    ? sourceName
-                    : "unknown"
-            );
-
-            return true;
-        }
-
-        bool registerNiTextureSuppressionBinding(
-            const char* texturePath,
-            RE::NiTexture* niTexture,
-            const char* sourceName)
-        {
-            auto* vanillaSrv =
-                getNiTextureSrv(
-                    texturePath,
-                    niTexture
-                );
-
-            if (vanillaSrv == nullptr)
-                return false;
-
-            bool changed = false;
-
-            {
-                std::unique_lock lock(
-                    bindingMutex
-                );
-
-                changed =
-                    suppressedVanillaSrvs.emplace(
-                        vanillaSrv
-                    ).second;
-            }
-
-            if (!changed)
-                return true;
-
-            hasPresentationBindings.store(
-                true,
-                std::memory_order_release
-            );
-
-            REX::INFO(
-                "Bound target-local f4ffmpeg TV raster-scan suppression '{}' via {}.",
-                canonicalTextureLookupPath(
-                    texturePath
-                        ? texturePath
-                        : ""
-                ),
                 sourceName
                     ? sourceName
                     : "unknown"
@@ -4014,9 +3916,6 @@ namespace f4ffmpeg
         std::atomic_bool effectRenderPassHookObserved =
             false;
 
-        std::atomic_bool effectBaseTextureHookObserved =
-            false;
-
         enum class workshopTvEffectKind : std::uint8_t
         {
             other,
@@ -4045,15 +3944,6 @@ namespace f4ffmpeg
         std::mutex tvGeometryAssociationDiagnosticMutex;
         std::unordered_set<const RE::BSGeometry*>
             tvGeometryAssociationDiagnostics;
-
-        // Once a touched-TV effect property has been classified and its matching
-        // config option is enabled, GetBaseTexture returns nullptr for this exact
-        // property. Keep this property-local instead of blacklisting the texture's
-        // SRV globally; shared utility textures can then continue rendering on
-        // untouched TVs and unrelated NIFs.
-        std::shared_mutex nulledTvEffectPropertiesMutex;
-        std::unordered_set<const RE::BSShaderProperty*>
-            nulledTvEffectProperties;
 
         std::mutex tvEffectDiagnosticMutex;
         std::unordered_set<std::string>
@@ -4439,89 +4329,6 @@ namespace f4ffmpeg
             }
         }
 
-        bool markWorkshopTvEffectTextureNull(
-            const RE::BSShaderProperty* shaderProperty,
-            workshopTvEffectKind kind)
-        {
-            if (
-                shaderProperty == nullptr ||
-                !shouldSuppressWorkshopTvEffect(kind))
-            {
-                return false;
-            }
-
-            bool changed = false;
-
-            {
-                std::unique_lock lock(
-                    nulledTvEffectPropertiesMutex
-                );
-
-                changed =
-                    nulledTvEffectProperties.emplace(
-                        shaderProperty
-                    ).second;
-            }
-
-            if (changed)
-            {
-                REX::INFO(
-                    "f4ffmpeg target-local workshop-TV {} property={} will return a null base texture.",
-                    workshopTvEffectKindName(kind),
-                    static_cast<const void*>(shaderProperty)
-                );
-            }
-
-            return true;
-        }
-
-        bool isWorkshopTvEffectTextureNulled(
-            const RE::BSShaderProperty* shaderProperty)
-        {
-            if (shaderProperty == nullptr)
-                return false;
-
-            std::shared_lock lock(
-                nulledTvEffectPropertiesMutex
-            );
-
-            return nulledTvEffectProperties.find(
-                       shaderProperty
-                   ) != nulledTvEffectProperties.end();
-        }
-
-        RE::NiTexture* effectGetBaseTextureHook(
-            const RE::BSShaderProperty* shaderProperty)
-        {
-            if (!effectBaseTextureHookObserved.exchange(
-                    true,
-                    std::memory_order_acq_rel
-                ))
-            {
-                REX::INFO(
-                    "f4ffmpeg BSEffectShaderProperty::GetBaseTexture hook reached."
-                );
-            }
-
-            auto* baseTexture =
-                originalEffectGetBaseTexture(
-                    shaderProperty
-                );
-
-            if (
-                shaderProperty != nullptr &&
-                isWorkshopTvEffectTextureNulled(shaderProperty))
-            {
-                // Properties only enter the null set after GetRenderPasses has
-                // proven they belong to a touched TV (fadeNode or scene ancestry).
-                // GetBaseTexture has no geometry argument, so the property-local
-                // authorization itself is the durable ownership proof here.
-                return nullptr;
-            }
-
-            return baseTexture;
-        }
-
         RE::BSShaderProperty::RenderPassArray*
         effectGetRenderPassesHook(
             RE::BSShaderProperty* shaderProperty,
@@ -4574,60 +4381,8 @@ namespace f4ffmpeg
 
                 if (target)
                 {
-                    // The DLC04 Nuka commercial is authored as a UV flipbook. A
-                    // video SRV must see the full 0..1 UV range instead of one
-                    // 1/16 x 1/16 atlas cell. The NIF bakes that cell into the
-                    // BSTriShape vertex UVs, so after detaching the offset
-                    // controllers we magnify the shader UV transform by 16.
-                    // Apply this whenever the exact Nuka screen texture
-                    // is actually resolved to an f4ffmpeg target, including
-                    // Bethesda-placed Nuka-World FX references that were never
-                    // created through our spawn path.
-                    if (isNukaColaCommercialScreenTexture(textureName) &&
-                        nukaColaCommercialSurfaceNeedsSanitization(
-                            shaderProperty,
-                            geometry
-                        ))
-                    {
-                        // Load3D handles native surfaces that load while this
-                        // replacement is already active. This render-time pass is
-                        // the late-activation fallback: if the surface was loaded
-                        // before a location-specific target became active, climb
-                        // to the NIF root and run the same full sanitation now.
-                        RE::NiAVObject* root = geometry;
-                        while (root != nullptr && root->parent != nullptr)
-                            root = root->parent;
-
-                        nukaColaSanitizationStats stats{};
-                        sanitizeNukaColaMachineScreenObject(
-                            root,
-                            stats,
-                            true
-                        );
-
-                        if (stats.objectControllerChainsCleared != 0 ||
-                            stats.propertyControllerChainsCleared != 0 ||
-                            stats.behaviorGraphsRemoved != 0 ||
-                            stats.videoUvMaterialsExpanded != 0 ||
-                            stats.videoUvMaterialExpansionFailures != 0)
-                        {
-                            REX::INFO(
-                                "f4ffmpeg actively sanitized swapped Nuka-Cola commercial geometry '{}': "
-                                "{} object controller chain(s), {} property controller chain(s), "
-                                "{} behavior graph(s) removed, {} UV material(s) atlas-expanded, "
-                                "{} UV expansion failure(s).",
-                                geometry != nullptr && geometry->name.c_str() != nullptr
-                                    ? geometry->name.c_str()
-                                    : "<unnamed>",
-                                stats.objectControllerChainsCleared,
-                                stats.propertyControllerChainsCleared,
-                                stats.behaviorGraphsRemoved,
-                                stats.videoUvMaterialsExpanded,
-                                stats.videoUvMaterialExpansionFailures
-                            );
-                        }
-                    }
-
+                    // Edit Nuka controllers/materials only at Load3D. Once
+                    // attached, the topmost parent may be the whole cell.
                     // This rendered screen is now proven to be one f4ffmpeg
                     // handles. Record both ownership forms: fadeNode for the fast
                     // path and a shallow parent chain for TV assets whose sibling
@@ -4667,69 +4422,23 @@ namespace f4ffmpeg
                     effectKind
                 );
 
-                // Never classify the actual handled screen texture as an effect
-                // to remove, even if a mod gives its geometry/material a name
-                // containing one of our diagnostic tokens. For sibling TV effects
-                // with the corresponding option enabled, deliberately use both
-                // suppression boundaries:
-                //
-                //  1. mark the property so virtual GetBaseTexture returns nullptr;
-                //  2. clear/return its engine-owned RenderPassArray before Bethesda
-                //     can construct or submit the effect draw.
-                //
-                // RasterScan keeps its existing SRV-null presentation fallback as
-                // a third layer. Register that binding before the early return.
+                // Skip this effect draw without freeing cached passes other
+                // accumulators can still reference or nulling a shared texture.
                 if (
                     !target &&
                     shouldSuppressWorkshopTvEffect(
                         effectKind
                     ))
                 {
-                    markWorkshopTvEffectTextureNull(
-                        shaderProperty,
-                        effectKind
-                    );
-
-                    if (
-                        effectKind == workshopTvEffectKind::rasterScan &&
-                        textureName != nullptr &&
-                        *textureName != '\0')
-                    {
-                        registerNiTextureSuppressionBinding(
-                            textureName,
-                            baseTexture,
-                            "BSEffectShaderProperty::GetRenderPasses"
-                        );
-                    }
-
-                    shaderProperty->DoClearRenderPasses();
-
                     REX::DEBUG(
-                        "f4ffmpeg target-local workshop-TV {} property={} blocked render-pass after nulling base-texture",
+                        "f4ffmpeg skipped workshop-TV {} pass for property={}",
                         workshopTvEffectKindName(effectKind),
                         static_cast<const void*>(shaderProperty)
                     );
 
-                    return std::addressof(
-                        shaderProperty->renderPassList
-                    );
+                    static thread_local RE::BSShaderProperty::RenderPassArray emptyPasses;
+                    return &emptyPasses;
                 }
-            }
-
-            // Only unsuppressed effects reach Bethesda's pass builder.
-            auto* passes =
-                originalEffectGetRenderPasses(
-                    shaderProperty,
-                    geometry,
-                    renderMode,
-                    accumulator
-                );
-
-            if (
-                textureName == nullptr ||
-                *textureName == '\0')
-            {
-                return passes;
             }
 
             diagnoseResolvedTexturePath(
@@ -4746,7 +4455,11 @@ namespace f4ffmpeg
                 );
             }
 
-            return passes;
+            // All uses of the borrowed base texture and its name must finish
+            // before the engine is free to rebuild the property's passes.
+            return originalEffectGetRenderPasses(
+                shaderProperty, geometry, renderMode, accumulator
+            );
         }
 
         bool installEffectTextureHook()
@@ -4802,11 +4515,6 @@ namespace f4ffmpeg
                     &effectGetRenderPassesHook
                 );
 
-            const auto baseTextureReplacement =
-                reinterpret_cast<std::uintptr_t>(
-                    &effectGetBaseTextureHook
-                );
-
             REX::INFO(
                 "f4ffmpeg BSEffectShaderProperty vtable={}; "
                 "GetRenderPasses slot 2B={}, GetBaseTexture slot 39={}.",
@@ -4830,19 +4538,9 @@ namespace f4ffmpeg
                 renderPassesReplacement
             );
 
-            effectVtable.write_vfunc(
-                effectGetBaseTextureVtableIndex,
-                baseTextureReplacement
-            );
-
             const auto patchedRenderPasses =
                 readUnaligned<std::uintptr_t>(
                     getRenderPassesSlot
-                );
-
-            const auto patchedBaseTexture =
-                readUnaligned<std::uintptr_t>(
-                    getBaseTextureSlot
                 );
 
             if (patchedRenderPasses != renderPassesReplacement)
@@ -4854,23 +4552,11 @@ namespace f4ffmpeg
                 return false;
             }
 
-            if (patchedBaseTexture != baseTextureReplacement)
-            {
-                REX::ERROR(
-                    "Failed to patch BSEffectShaderProperty::GetBaseTexture."
-                );
-
-                return false;
-            }
-
             REX::INFO(
                 "f4ffmpeg patched BSEffectShaderProperty "
-                "GetRenderPasses slot 2B={} and GetBaseTexture slot 39={}.",
+                "GetRenderPasses slot 2B={}.",
                 reinterpret_cast<void*>(
                     patchedRenderPasses
-                ),
-                reinterpret_cast<void*>(
-                    patchedBaseTexture
                 )
             );
 
@@ -4879,16 +4565,6 @@ namespace f4ffmpeg
             );
 
             return true;
-        }
-
-        REX::W32::ID3D11ShaderResourceView* getProducedSrv(
-            const producedFrame& frame)
-        {
-            // The decoder now creates the Fallout-device SRV together with the
-            // texture. The producedFrame owns both COM references, and the
-            // shared_ptr held by the presentation hook keeps them alive through
-            // PSSetShaderResources. D3D11 retains its own reference once bound.
-            return frame.resourceView;
         }
 
         using psSetShaderResources_t = void(*)(
@@ -4959,6 +4635,11 @@ namespace f4ffmpeg
                 REX::W32::D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT>
                 replacementViews{};
 
+            // The producer may publish a new frame between processing slots.
+            // D3D11 takes its references only inside PSSetShaderResources.
+            std::array<std::shared_ptr<const producedFrame>,
+                REX::W32::D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT> boundFrames;
+
             std::copy_n(
                 views,
                 numViews,
@@ -4983,64 +4664,21 @@ namespace f4ffmpeg
                     target;
                 std::string texturePath;
 
-                bool suppress = false;
-
                 {
                     std::shared_lock lock(
                         bindingMutex
                     );
 
-                    suppress =
-                        suppressedVanillaSrvs.find(
-                            vanillaSrv
-                        ) != suppressedVanillaSrvs.end();
-
-                    if (!suppress)
+                    if (const auto path = texturePathsByVanillaSrv.find(vanillaSrv);
+                        path != texturePathsByVanillaSrv.end())
                     {
-                        if (const auto texturePathBinding =
-                                texturePathsByVanillaSrv.find(
-                                    vanillaSrv
-                                );
-                            texturePathBinding != texturePathsByVanillaSrv.end())
-                        {
-                            texturePath =
-                                texturePathBinding->second;
-                        }
-
-                        const auto binding =
-                            targetsByVanillaSrv.find(
-                                vanillaSrv
-                            );
-
-                        if (binding != targetsByVanillaSrv.end())
-                        {
-                            target =
-                                binding->second;
-                        }
+                        texturePath = path->second;
                     }
-                }
-
-                if (suppress)
-                {
-                    // A null D3D11 SRV is a legal unbound resource. Shader reads
-                    // return zero, removing the target-local RasterScan texture
-                    // without manufacturing a replacement resource.
-                    replacementViews[index] =
-                        nullptr;
-
-                    replacedAny = true;
-
-                    if (!rasterScanSuppressionObserved.exchange(
-                            true,
-                            std::memory_order_acq_rel
-                        ))
+                    if (const auto binding = targetsByVanillaSrv.find(vanillaSrv);
+                        binding != targetsByVanillaSrv.end())
                     {
-                        REX::INFO(
-                            "f4ffmpeg target-local workshop-TV raster-scan suppression reached D3D11 presentation."
-                        );
+                        target = binding->second;
                     }
-
-                    continue;
                 }
 
                 if (texturePath.empty())
@@ -5067,9 +4705,10 @@ namespace f4ffmpeg
 
                 target = locationTarget;
 
-                const auto transition =
+                auto transition =
                     target->getTransitionPresentation();
 
+                auto& frame = boundFrames[index];
                 if (transition.active)
                 {
                     switch (transition.method)
@@ -5081,50 +4720,21 @@ namespace f4ffmpeg
 
                         case transitionMethod::blackFrame:
                             // A null SRV is a legal D3D11 unbound resource and
-                            // samples as zero. This is intentionally the same
-                            // mechanism used by target-local raster suppression.
+                            // samples as zero.
                             replacementViews[index] = nullptr;
                             replacedAny = true;
                             continue;
 
                         case transitionMethod::holdLastFrame:
                         case transitionMethod::image:
-                        {
-                            const auto& transitionFrame =
-                                transition.frame;
-
-                            if (
-                                !transitionFrame ||
-                                transitionFrame->texture == nullptr ||
-                                transitionFrame->resourceView == nullptr)
-                            {
-                                // HoldLastFrame has nothing useful to hold before
-                                // the first produced frame. Image is resolved back
-                                // to the global fallback before reaching this path
-                                // if its preload failed. Vanilla is the safest
-                                // final presentation fallback.
-                                continue;
-                            }
-
-                            auto* transitionSrv =
-                                getProducedSrv(
-                                    *transitionFrame
-                                );
-
-                            if (transitionSrv == nullptr)
-                                continue;
-
-                            replacementViews[index] =
-                                transitionSrv;
-
-                            replacedAny = true;
-                            continue;
-                        }
+                            frame = std::move(transition.frame);
+                            break;
                     }
                 }
-
-                const auto frame =
-                    target->getLatestFrame();
+                else
+                {
+                    frame = target->getLatestFrame();
+                }
 
                 if (
                     !frame ||
@@ -5136,19 +4746,9 @@ namespace f4ffmpeg
                     continue;
                 }
 
-                auto* producedSrv =
-                    getProducedSrv(
-                        *frame
-                    );
-
-                if (producedSrv == nullptr)
-                    continue;
-
-                replacementViews[index] =
-                    producedSrv;
-
+                replacementViews[index] = frame->resourceView;
                 replacedAny = true;
-                presentedVideoFrame = true;
+                presentedVideoFrame |= !transition.active;
             }
 
             if (
@@ -5755,7 +5355,7 @@ namespace f4ffmpeg
                 {
                     REX::WARN(
                         "f4ffmpeg could not install Nuka-Cola Load3D sanitation; "
-                        "render-time active-swap sanitation remains available."
+                        "screens will retain their authored animation and UVs."
                     );
                 }
 

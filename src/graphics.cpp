@@ -37,12 +37,17 @@ namespace f4ffmpeg
             return false;
         }
 
+        const auto deviceFlags =
+            rendererData->device->GetCreationFlags();
+
+        if (deviceFlags & REX::W32::D3D11_CREATE_DEVICE_SINGLETHREADED)
+        {
+            REX::ERROR("Cannot create video textures on worker threads: Fallout's D3D11 device is single-threaded.");
+            return false;
+        }
+
         d3d11Device = rendererData->device;
         d3d11DeviceContext = rendererData->context;
-
-
-        const auto deviceFlags =
-            d3d11Device->GetCreationFlags();
 
         constexpr std::uint32_t videoSupportFlag =
             0x800;

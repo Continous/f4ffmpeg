@@ -146,8 +146,8 @@ std::string canonicalTextureLookupPath(const char* path) { return path; }
 '''
     statements = re.findall(r'REX::(?:LOG_)?DEBUG\s*\(.*?\);', source, re.S)
     selected = [s for s in statements if any(marker in s for marker in (
-        "URL deferred:", "parsing INI item", "f4ffmpeg INDEXING standalone INI", "blocked render-pass after nulling base-texture"))]
-    for marker in ("URL deferred:", "parsing INI item", "blocked render-pass after nulling base-texture"):
+        "URL deferred:", "parsing INI item", "f4ffmpeg INDEXING standalone INI", "skipped workshop-TV"))]
+    for marker in ("URL deferred:", "parsing INI item", "skipped workshop-TV"):
         if sum(marker in s for s in selected) != 1:
             raise ValueError(f"Expected one production log statement for {marker}")
     logging_support = r'''
@@ -162,6 +162,8 @@ videoPlaybackSettings playbackSettings;
 bool hasLocationPlayback = true, hasGlobalPlayback = true;
 '''
     return {
+        "presentation": Path(__file__).with_name("presentation-bind-test.cpp.in").read_text().replace(
+            "/* INSERT_HOOK */", between(source, "        void psSetShaderResourcesHook(", "        bool installPresentationHook()")),
         "location": PREAMBLE + location_struct + location + LOCATION_TESTS,
         "target": PREAMBLE + structs + location_struct + target_support + target + TARGET_TESTS,
         "logging": PREAMBLE + logging_support + "\n".join(selected) + '\ncheck(true, "production log statements compile and format");}\n',

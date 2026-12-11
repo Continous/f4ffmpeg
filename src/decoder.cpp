@@ -16,6 +16,8 @@
 #include "graphics.h"
 #include <cmath>
 #include <filesystem>
+#include <REX/W32/COMPTR.h>
+#include <REX/W32/D3D11_4.h>
 
 extern "C"
 {
@@ -93,6 +95,18 @@ bool dumpProducedFrame(
         return false;
     }
 
+    // Producer workers do not own Fallout's immediate context. A plugin
+    // mutex would serialize our dumps, but not the game's rendering.
+    REX::W32::ComPtr<REX::W32::ID3D11Multithread> multithread;
+    if (context->QueryInterface(
+            REX::W32::IID_ID3D11Multithread,
+            reinterpret_cast<void**>(multithread.GetAddressOf())) < 0 ||
+        !multithread->GetMultithreadProtected())
+    {
+        REX::WARN("Skipping GPU frame dump: Fallout's immediate context is not multithread-protected.");
+        return false;
+    }
+
     REX::INFO(
         "Writing produced frame dump to {}",
         outputPath
@@ -104,6 +118,13 @@ bool dumpProducedFrame(
     frame.texture->GetDesc(
         &desc
     );
+    if (desc.width != frame.width || desc.height != frame.height ||
+        desc.format != REX::W32::DXGI_FORMAT_R8G8B8A8_UNORM ||
+        desc.sampleDesc.count != 1 || desc.arraySize != 1 || desc.mipLevels != 1)
+    {
+        REX::WARN("Skipping GPU frame dump: texture does not match the expected RGBA8 frame.");
+        return false;
+    }
 
     REX::W32::D3D11_TEXTURE2D_DESC stagingDesc =
         desc;
@@ -119,19 +140,18 @@ bool dumpProducedFrame(
     // Staging resources cannot retain the shared/keyed-mutex flags.
     stagingDesc.miscFlags = 0;
 
-    REX::W32::ID3D11Texture2D*
-        stagingTexture = nullptr;
+    REX::W32::ComPtr<REX::W32::ID3D11Texture2D> stagingTexture;
 
     const auto createResult =
         device->CreateTexture2D(
             &stagingDesc,
             nullptr,
-            &stagingTexture
+            stagingTexture.GetAddressOf()
         );
 
     if (
         createResult < 0 ||
-        stagingTexture == nullptr)
+        stagingTexture.Get() == nullptr)
     {
         REX::WARN(
             "Failed to create produced-frame "
@@ -144,10 +164,11 @@ bool dumpProducedFrame(
         return false;
     }
 
-    // GPU texture -> CPU-readable staging texture.
+    const int stride = static_cast<int>(desc.width * 4);
+    std::vector<std::uint8_t> pixels(static_cast<std::size_t>(stride) * desc.height);
 
     context->CopyResource(
-        stagingTexture,
+        stagingTexture.Get(),
         frame.texture
     );
 
@@ -156,7 +177,7 @@ bool dumpProducedFrame(
 
     const auto mapResult =
         context->Map(
-            stagingTexture,
+            stagingTexture.Get(),
             0,
             REX::W32::D3D11_MAP_READ,
             0,
@@ -173,24 +194,10 @@ bool dumpProducedFrame(
             )
         );
 
-        stagingTexture->Release();
-
         return false;
     }
 
     // Our canonical texture is RGBA8. TGA expects B,G,R,A byte ordering.
-
-    const int stride =
-        static_cast<int>(
-            frame.width * 4
-        );
-
-    std::vector<std::uint8_t> pixels(
-        static_cast<std::size_t>(stride) *
-        static_cast<std::size_t>(
-            frame.height
-        )
-    );
 
     for (
         std::uint32_t y = 0;
@@ -232,11 +239,9 @@ bool dumpProducedFrame(
     }
 
     context->Unmap(
-        stagingTexture,
+        stagingTexture.Get(),
         0
     );
-
-    stagingTexture->Release();
 
     return writeTga(
         outputPath,
@@ -1623,19 +1628,13 @@ bool decoder::openBackend(
         return false;
     }
 
-    AVPixelFormat candidateHardwareFormat =
-        AV_PIX_FMT_NONE;
-
     if (backend != decoderBackendKind::software)
     {
-        candidateHardwareFormat =
-            hardwareConfig->pix_fmt;
-
-        // get_format can run inside avcodec_open2(). Point opaque at a local
-        // value while probing, then repoint it at the persistent member once
-        // this candidate becomes the active decoder.
+        // FFmpeg can copy opaque into codec worker contexts during open.
+        // Point them at the codec's immutable, static HW configuration;
+        // getHardwareFormat only reads it (the C API takes a void*).
         candidateContext->opaque =
-            &candidateHardwareFormat;
+            const_cast<AVPixelFormat*>(&hardwareConfig->pix_fmt);
 
         candidateContext->get_format =
             getHardwareFormat;
@@ -1718,12 +1717,6 @@ bool decoder::openBackend(
     // Commit only after device + codec + packet have all initialized.
     if (backend != decoderBackendKind::software)
     {
-        hardwarePixelFormat =
-            candidateHardwareFormat;
-
-        candidateContext->opaque =
-            &hardwarePixelFormat;
-
         if (!reusingDevice)
         {
             av_buffer_unref(
@@ -1781,15 +1774,6 @@ bool decoder::openBackend(
 
     hardwareDeviceType =
         candidateDeviceType;
-
-    if (backend == decoderBackendKind::software)
-    {
-        hardwareDeviceType =
-            AV_HWDEVICE_TYPE_NONE;
-
-        hardwarePixelFormat =
-            AV_PIX_FMT_NONE;
-    }
 
     decoderDraining = false;
     decoderEOF = false;
@@ -2133,9 +2117,6 @@ bool decoder::initializeVideoDecoder()
 
         activeBackend =
             decoderBackendKind::software;
-
-        hardwarePixelFormat =
-            AV_PIX_FMT_NONE;
 
         decoderDraining = false;
         decoderEOF = false;
