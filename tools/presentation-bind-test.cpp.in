@@ -1,0 +1,80 @@
+// Run via check_nif_source.py, which inserts the production hook below.
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cassert>
+#include <shared_mutex>
+#include <unordered_map>
+#include "playbackPolicy.h"
+
+namespace REX {
+void INFO(const char*) {}
+namespace W32 {
+struct ID3D11ShaderResourceView {};
+struct ID3D11DeviceContext {};
+constexpr unsigned D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT = 128;
+}
+}
+
+namespace f4ffmpeg {
+using View = REX::W32::ID3D11ShaderResourceView;
+using Context = REX::W32::ID3D11DeviceContext;
+struct producedFrame { View* texture; View* resourceView; };
+struct videoTarget {
+    transitionPresentation transition;
+    std::shared_ptr<const producedFrame> latest;
+    auto getTransitionPresentation() const { return transition; }
+    auto getLatestFrame() const { return latest; }
+    std::string getTexturePath() const { return {}; }
+};
+
+Context context;
+auto* falloutDeviceContext = &context;
+std::atomic_bool hasPresentationBindings{true}, presentationObserved{}, psHookObserved{};
+std::shared_mutex bindingMutex;
+std::unordered_map<View*, std::string> texturePathsByVanillaSrv;
+std::unordered_map<View*, std::shared_ptr<const videoTarget>> targetsByVanillaSrv;
+std::unordered_map<std::string, std::shared_ptr<videoTarget>> targets;
+auto getVideoTargetForTexture(const char* path) { return targets.at(path); }
+
+std::array<std::weak_ptr<const producedFrame>, 3> expected;
+View vanilla[6], video[3];
+bool bound = false;
+void originalPSSetShaderResources(Context*, unsigned start, unsigned count, View* const* views)
+{
+    // Simulate publication of new frames before D3D takes references.
+    targets.clear();
+    assert(start == 4 && count == 6);
+    for (unsigned i = 0; i < expected.size(); ++i) {
+        assert(!expected[i].expired() && views[i] == &video[i]);
+    }
+    assert(views[3] == nullptr && views[4] == &vanilla[4] && views[5] == &vanilla[5]);
+    bound = true;
+}
+
+/* INSERT_HOOK */
+}
+
+int main()
+{
+    using namespace f4ffmpeg;
+    View* views[6];
+    for (unsigned i = 0; i < 6; ++i) {
+        views[i] = &vanilla[i];
+        if (i == 5) continue; // unmapped texture
+        auto path = std::to_string(i);
+        texturePathsByVanillaSrv[views[i]] = path;
+        auto target = targets[path] = std::make_shared<videoTarget>();
+        if (i < 3) {
+            auto frame = std::make_shared<producedFrame>(&video[i], &video[i]);
+            expected[i] = frame;
+            if (i == 0) target->latest = frame;
+            else target->transition = {true, i == 1 ? transitionMethod::holdLastFrame : transitionMethod::image, frame};
+        } else {
+            target->transition = {true, i == 3 ? transitionMethod::blackFrame : transitionMethod::vanillaDDS, {}};
+        }
+    }
+    psSetShaderResourcesHook(&context, 4, 6, views);
+    assert(bound);
+    for (const auto& frame : expected) assert(frame.expired());
+}
